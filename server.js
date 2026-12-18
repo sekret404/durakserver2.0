@@ -1,7 +1,33 @@
-const http=require('http'),{WebSocketServer}=require('ws');
+const http=require('http'),fs=require('fs'),crypto=require('crypto'),{WebSocketServer}=require('ws');
+/* ===== хранилище: профили (хеш токена) и неполученные подарки =====
+   По умолчанию пишется в файл DATA_FILE (data.json). На бесплатном Render диск стирается при перезапуске,
+   поэтому для надёжности задай UPSTASH_REDIS_REST_URL и UPSTASH_REDIS_REST_TOKEN (бесплатная Redis-база upstash.com). */
+const FILE=process.env.DATA_FILE||'data.json',UP=process.env.UPSTASH_REDIS_REST_URL,UT=process.env.UPSTASH_REDIS_REST_TOKEN;
+let STORE={tokens:{},gifts:{}},timer=0;
+async function load(){try{if(UP){const r=await fetch(UP+'/get/durak',{headers:{Authorization:'Bearer '+UT}}).then(r=>r.json());if(r.result)STORE=JSON.parse(r.result)}else STORE=JSON.parse(fs.readFileSync(FILE,'utf8'))}catch(e){console.log('storage: starting empty',e.code||e.message)}STORE.tokens??={};STORE.gifts??={}}
+async function flush(){const s=JSON.stringify(STORE);try{if(UP)await fetch(UP+'/set/durak',{method:'POST',headers:{Authorization:'Bearer '+UT},body:s});else{fs.writeFileSync(FILE+'.tmp',s);fs.renameSync(FILE+'.tmp',FILE)}}catch(e){console.error('save failed:',e.message)}}
+const save=()=>{clearTimeout(timer);timer=setTimeout(flush,1500)};
+['SIGTERM','SIGINT'].forEach(s=>process.on(s,async()=>{await flush();process.exit(0)}));
+/* ===== админ: пароль в переменной окружения ADMIN_PASSWORD (Render → Environment) ===== */
+const ADMIN=process.env.ADMIN_PASSWORD||'',NAME=/^[a-z0-9_]{3,16}$/,sha=s=>crypto.createHash('sha256').update(String(s)).digest(),fails=new Map();
+const addrOf=q=>String(q.headers['x-forwarded-for']||q.socket.remoteAddress||'').split(',')[0].trim();
+const toInt=(v,max)=>Math.max(0,Math.min(max,Math.floor(+v)||0));
+function adminCheck(pw,addr){let f=fails.get(addr);if(f?.until&&f.until<=Date.now())fails.delete(addr),f=null;if(f?.until)return'lock';if(!ADMIN)return'off';
+  if(crypto.timingSafeEqual(sha(pw),sha(ADMIN))){fails.delete(addr);return'ok'}
+  const n=(f?.n||0)+1;fails.set(addr,{n,until:n>=5?Date.now()+300000:0});return'bad'}
+function adminGift(ws,addr,m){
+  const out=o=>ws.send(JSON.stringify(o)),a=adminCheck(m.pw,addr);
+  if(a!=='ok')return out({type:'admin_err',text:{lock:'Слишком много попыток, подожди 5 минут',bad:'Неверный пароль админа',off:'На сервере не задан ADMIN_PASSWORD'}[a]});
+  const to=String(m.to||'').toLowerCase().replace(/^@/,'');if(!NAME.test(to))return out({type:'admin_err',text:'Неверный юзернейм'});
+  const g={id:crypto.randomUUID(),t:Date.now(),money:toInt(m.money,1e12),gem:toInt(m.gem,1e12),cups:toInt(m.cups,1e9),prem:!!m.prem};
+  if(m.ach==='all')g.ach='all';else if(Array.isArray(m.ach))g.ach=[...new Set(m.ach.map(Number).filter(n=>Number.isInteger(n)&&n>=0&&n<200))].slice(0,100);
+  if(!(g.money||g.gem||g.cups||g.prem||g.ach==='all'||g.ach?.length))return out({type:'admin_err',text:'Нечего выдавать'});
+  const q=STORE.gifts[to]??=[];q.push(g);if(q.length>100)q.shift();save();
+  const online=users.get(to)?.ws?.readyState===1;if(online)send(to,{type:'gifts',list:[g]});
+  out({type:'admin_ok',to,online,known:!!STORE.tokens[to],id:g.id})}
 const users=new Map(),rooms=new Map(); // name -> {token,ws,room}
 const srv=http.createServer((q,r)=>r.end('durak server ok'));
-const wss=new WebSocketServer({server:srv,maxPayload:2048});
+const wss=new WebSocketServer({server:srv,maxPayload:4096});
 const send=(n,m)=>{const w=users.get(n)?.ws;if(w?.readyState===1)w.send(JSON.stringify(m))};
 const R=c=>c%13,U=c=>c/13|0;
 const beats=(G,c,a)=>U(c)==U(a)?R(c)>R(a):U(c)==G.tr;
@@ -97,18 +123,22 @@ function enter(name,rm){
   if(rm.players.length>=6)return send(name,{type:'error',text:'В комнате нет мест'});
   leave(name);rm.G=null;rm.players.push(name);users.get(name).room=rm.code;push(rm);
 }
-wss.on('connection',ws=>{
-  let me=null;
+wss.on('connection',(ws,req)=>{
+  let me=null;const addr=addrOf(req);
   ws.alive=true;ws.on('pong',()=>ws.alive=true);ws.on('error',()=>{});
   ws.on('message',buf=>{try{
     const m=JSON.parse(buf);
+    if(m.type==='admin_gift')return adminGift(ws,addr,m);
     if(m.type==='hello'){
       const n=String(m.name).toLowerCase(),token=String(m.token);
       if(me||!/^[a-z0-9_]{3,16}$/.test(n)||token.length<8)return ws.send(JSON.stringify({type:'error',text:'Юзернейм: 3–16 знаков, латиница, цифры, _'}));
       const old=users.get(n);
       if(old&&old.token!==token)return ws.send(JSON.stringify({type:'error',text:'Этот юзернейм занят'}));
+      const th=crypto.createHash('sha256').update(token).digest('hex');
+      if(STORE.tokens[n]&&STORE.tokens[n]!==th)return ws.send(JSON.stringify({type:'error',text:'Этот юзернейм занят'}));
+      if(!STORE.tokens[n]){STORE.tokens[n]=th;save()}
       old?.ws?.close();me=n;users.set(n,{token,ws,room:old?.room??null});
-      send(n,{type:'hello',name:n});const rm=rooms.get(old?.room);if(rm)push(rm);return;
+      send(n,{type:'hello',name:n});if(STORE.gifts[n]?.length)send(n,{type:'gifts',list:STORE.gifts[n]});const rm=rooms.get(old?.room);if(rm)push(rm);return;
     }
     if(!me||users.get(me).ws!==ws)return;
     const u=users.get(me),rm=rooms.get(u.room),G=rm?.G,i=rm?.players.indexOf(me);
@@ -117,6 +147,7 @@ wss.on('connection',ws=>{
     else if(m.type==='create'){let code;do code=String(1000+Math.random()*9000|0);while(rooms.has(code));const r={code,players:[],trans:!!m.trans,G:null,end:0};rooms.set(code,r);enter(me,r)}
     else if(m.type==='join'){const r=rooms.get(String(m.code));r?enter(me,r):send(me,{type:'error',text:'Комната не найдена'})}
     else if(m.type==='invite'&&rm)send(String(m.to),{type:'invite',from:me,code:rm.code});
+    else if(m.type==='gift_ack'){const ids=(Array.isArray(m.ids)?m.ids:[]).slice(0,100).map(String);STORE.gifts[me]=(STORE.gifts[me]||[]).filter(g=>!ids.includes(g.id));if(!STORE.gifts[me].length)delete STORE.gifts[me];save()}
     else if(m.type==='leave')leave(me);
     else if(m.type==='start'&&rm&&i===0&&(!G||G.over)){if(rm.players.length<2)return send(me,{type:'error',text:'Нужно минимум 2 игрока'});rm.G=deal(rm.players,rm.trans);changed(rm)}
     else if(G&&!G.over&&m.type==='play'){if(play(G,i,m.card,m.to))changed(rm)}
@@ -127,4 +158,4 @@ wss.on('connection',ws=>{
     setTimeout(()=>{if(users.get(me)?.ws===ws)leave(me)},60000)});
 });
 setInterval(()=>wss.clients.forEach(w=>{if(!w.alive)return w.terminate();w.alive=false;w.ping()}),25000);
-srv.listen(process.env.PORT||10000,'0.0.0.0',()=>console.log('listening',srv.address().port));
+load().then(()=>srv.listen(process.env.PORT||10000,'0.0.0.0',()=>console.log('listening',srv.address().port,UP?'(storage: upstash)':'(storage: file)',ADMIN?'':'(ADMIN_PASSWORD not set)')));
